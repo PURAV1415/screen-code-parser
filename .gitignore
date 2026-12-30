@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.tmp
+diagram-app/node_modules/
+diagram-app/dist/
+diagram-app/src-tauri/target/

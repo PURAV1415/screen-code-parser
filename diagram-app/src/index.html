@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Structure Model JSON (Live)</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      body {
+        margin: 0;
+        padding: 12px 16px;
+        background: #14171c;
+        color: #e6edf3;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        box-sizing: border-box;
+        gap: 8px;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        font-size: 13px;
+        border-bottom: 1px solid #2b313b;
+        padding-bottom: 8px;
+      }
+      #status {
+        color: #8b949e;
+      }
+      #error {
+        display: none;
+        padding: 8px 10px;
+        border-radius: 6px;
+        background: #3d1c1e;
+        border: 1px solid #f85149;
+        color: #ffa198;
+        font-size: 12px;
+        white-space: pre-wrap;
+      }
+      #json-output {
+        flex: 1;
+        margin: 0;
+        padding: 12px;
+        overflow: auto;
+        background: #0d1117;
+        border: 1px solid #2b313b;
+        border-radius: 6px;
+        font-size: 12px;
+        line-height: 1.45;
+        white-space: pre;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong id="title">No Notepad file yet</strong>
+      <span id="status">Starting Python helper...</span>
+    </header>
+    <div id="error"></div>
+    <pre id="json-output">{}</pre>
+
+    <script>
+      const titleEl = document.getElementById("title");
+      const statusEl = document.getElementById("status");
+      const errorEl = document.getElementById("error");
+      const jsonEl = document.getElementById("json-output");
+
+      function showError(msg) {
+        errorEl.style.display = "block";
+        errorEl.textContent = msg;
+        statusEl.textContent = "Error";
+      }
+
+      function clearError() {
+        errorEl.style.display = "none";
+        errorEl.textContent = "";
+      }
+
+      const listen = window.__TAURI__?.event?.listen;
+      if (!listen) {
+        showError("Tauri event API not available (withGlobalTauri may be disabled).");
+      } else {
+        listen("helper-message", (event) => {
+          let msg;
+          try {
+            msg = JSON.parse(event.payload);
+          } catch (e) {
+            showError("Invalid JSON from helper: " + event.payload);
+            return;
+          }
+
+          if (msg.type === "status") {
+            statusEl.textContent = msg.message || "";
+          } else if (msg.type === "error") {
+            showError(msg.message || "Helper reported an error.");
+          } else if (msg.type === "model") {
+            clearError();
+            titleEl.textContent = msg.title || "Notepad";
+            const outOfDate = msg.model && msg.model.is_out_of_date;
+            statusEl.textContent = outOfDate
+              ? "Live (out of date - syntax error)"
+              : "Live";
+            jsonEl.textContent = JSON.stringify(msg.model, null, 2);
+          }
+        });
+
+        listen("helper-error", (event) => {
+          showError(String(event.payload));
+        });
+      }
+    </script>
+  </body>
+</html>
