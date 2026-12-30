@@ -1,0 +1,22 @@
+{
+  "name": "screen-parser-sender",
+  "displayName": "Screen Parser Sender",
+  "description": "Sends the active editor's text, language ID, and file name to a local temp JSON snapshot for Screen Code Parser (no network, read-only).",
+  "version": "1.0.0",
+  "publisher": "local-screen-parser",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:screenParser.sendCurrentFile"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "screenParser.sendCurrentFile",
+        "title": "Screen Parser: Send Current File"
+      }
+    ]
+  }
+}
