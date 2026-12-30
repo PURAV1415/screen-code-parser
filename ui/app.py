@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -15,6 +17,7 @@ from parser import (
     ParseResult,
     SupportedLanguage,
     Symbol,
+    SyntaxNode,
     Token,
     WarningItem,
     build_symbol_table,
@@ -24,10 +27,13 @@ from parser import (
     parse_code,
 )
 from reader import (
+    LiveWatcher,
     NotepadWindow,
+    WatchUpdate,
     format_snapshot_time_and_age,
     list_notepad_windows,
     map_vscode_language,
+    normalize_notepad_title,
     read_notepad_text,
     read_vscode_snapshot,
 )
@@ -46,8 +52,18 @@ class ScreenCodeParserApp:
         self._symbol_by_iid: Dict[str, Symbol] = {}
         self._warning_by_iid: Dict[str, WarningItem] = {}
         self._last_result: Optional[ParseResult] = None
+        self._last_valid_tree: Optional[SyntaxNode] = None
+        self._last_valid_title_key: Optional[str] = None
+        self._tree_is_out_of_date: bool = False
+
+        self._watcher: Optional[LiveWatcher] = None
+        self._watch_generation: int = 0
+        self._pending_lock = threading.Lock()
+        self._pending_update: Optional[WatchUpdate] = None
+        self._ui_apply_scheduled: bool = False
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.reload_windows()
 
     def _build_ui(self) -> None:
@@ -97,7 +113,11 @@ class ScreenCodeParserApp:
             command=self._update_syntax_tree_view,
         ).pack(side=tk.LEFT, padx=(0, 10))
 
-        ttk.Button(toolbar, text="Refresh", command=self.refresh).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Refresh", command=self.refresh).pack(side=tk.LEFT, padx=(0, 6))
+        self.start_btn = ttk.Button(toolbar, text="Start", command=self.start_watching)
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.stop_btn = ttk.Button(toolbar, text="Stop", command=self.stop_watching, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT)
 
         self.status_var = tk.StringVar(value="Select a Notepad window and press Refresh.")
         status_bar = ttk.Label(
@@ -256,25 +276,165 @@ class ScreenCodeParserApp:
         return SupportedLanguage(choice.lower())
 
     def _on_source_change(self, _event: Optional[tk.Event] = None) -> None:
+        self.stop_watching()
         if self.source_var.get() == "VS Code":
             self.window_combo.configure(state=tk.DISABLED)
             self.reload_btn.configure(state=tk.DISABLED)
+            self.start_btn.configure(state=tk.DISABLED)
             self.status_var.set(
                 "Source: VS Code. Run 'Screen Parser: Send Current File' in VS Code, then click Refresh."
             )
         else:
             self.window_combo.configure(state="readonly")
             self.reload_btn.configure(state=tk.NORMAL)
+            self.start_btn.configure(state=tk.NORMAL)
             self.reload_windows()
 
-    def _populate_results(self, text: str, result: ParseResult, status_text: str) -> None:
+    def _on_close(self) -> None:
+        self.stop_watching()
+        self.root.destroy()
+
+    def start_watching(self) -> None:
+        if self.source_var.get() != "Notepad":
+            self.status_var.set("Live watching is supported for Notepad + Python only.")
+            return
+        idx = self.window_combo.current()
+        if idx < 0 or idx >= len(self._windows):
+            self._clear_results()
+            self.status_var.set("Error: No Notepad window selected. Click Reload Windows.")
+            return
+        win = self._windows[idx]
+        lang_mode = self.lang_var.get()
+        if lang_mode == "Auto":
+            detected = detect_language_from_title(win.title)
+            if detected != SupportedLanguage.PYTHON:
+                self._clear_results()
+                self.status_var.set(
+                    f"Live watch supports Python only ({win.title!r}). "
+                    "Open a .py file or set Language to Python."
+                )
+                return
+        elif lang_mode != "Python":
+            self.status_var.set("Live watch supports Python only. Set Language to Auto or Python.")
+            return
+
+        self.stop_watching()
+        self._watch_generation += 1
+        gen = self._watch_generation
+        self._last_valid_tree = None
+        self._last_valid_title_key = normalize_notepad_title(win.title)
+        self._tree_is_out_of_date = False
+
+        self._watcher = LiveWatcher(
+            handle=win.handle,
+            language_mode=lang_mode,
+            generation=gen,
+            on_update=self._on_watch_update_bg,
+            on_stop=self._on_watch_stop_bg,
+        )
+        self._watcher.start()
+        self.start_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state=tk.NORMAL)
+        self.status_var.set(f"Watching {win.title} (Python)...")
+
+    def stop_watching(self, status_message: Optional[str] = None) -> None:
+        self._watch_generation += 1
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher = None
+        with self._pending_lock:
+            self._pending_update = None
+            self._ui_apply_scheduled = False
+        if self.source_var.get() == "Notepad":
+            self.start_btn.configure(state=tk.NORMAL)
+        self.stop_btn.configure(state=tk.DISABLED)
+        if status_message:
+            self.status_var.set(status_message)
+
+    def _on_watch_update_bg(self, update: WatchUpdate) -> None:
+        if update.generation != self._watch_generation:
+            return
+        with self._pending_lock:
+            # Latest-only slot: never let UI updates pile up.
+            self._pending_update = update
+            if not self._ui_apply_scheduled:
+                self._ui_apply_scheduled = True
+                self.root.after(0, self._apply_pending_update)
+
+    def _on_watch_stop_bg(self, reason: str, generation: int) -> None:
+        if generation != self._watch_generation:
+            return
+        self.root.after(0, lambda: self._handle_watch_stop(reason, generation))
+
+    def _handle_watch_stop(self, reason: str, generation: int) -> None:
+        if generation != self._watch_generation:
+            return
+        self.stop_watching(status_message=reason)
+
+    def _apply_pending_update(self) -> None:
+        with self._pending_lock:
+            update = self._pending_update
+            self._pending_update = None
+            self._ui_apply_scheduled = False
+        if update is None or update.generation != self._watch_generation:
+            return
+
+        t_ui_start = time.perf_counter()
+        if update.tab_changed or (
+            self._last_valid_title_key is not None
+            and update.title_key != self._last_valid_title_key
+        ):
+            self._last_valid_tree = None
+        self._last_valid_title_key = update.title_key
+
+        if not update.result.has_errors:
+            self._last_valid_tree = update.result.syntax_tree
+            self._tree_is_out_of_date = False
+        else:
+            self._tree_is_out_of_date = self._last_valid_tree is not None
+
+        self._populate_results(
+            update.text,
+            update.result,
+            "",
+            symbol_result=update.symbol_result,
+            preserve_scroll=True,
+        )
+        ui_ms = (time.perf_counter() - t_ui_start) * 1000.0
+        total_ms = update.poll_wait_ms + update.read_parse_ms + ui_ms
+        tree_state = " (tree out of date)" if self._tree_is_out_of_date else ""
+        self.status_var.set(
+            f"Watching: {update.title} | ~{total_ms:.0f} ms "
+            f"(read+parse {update.read_parse_ms:.0f} ms, ui {ui_ms:.0f} ms) | "
+            f"Tokens: {len(update.result.tokens)} | "
+            f"Errors: {len(update.result.syntax_errors)}{tree_state}"
+        )
+
+    def _populate_results(
+        self,
+        text: str,
+        result: ParseResult,
+        status_text: str,
+        symbol_result=None,
+        preserve_scroll: bool = False,
+    ) -> None:
         self._last_result = result
+
+        code_y = self.code_text.yview()[0] if preserve_scroll else 0.0
+        code_x = self.code_text.xview()[0] if preserve_scroll else 0.0
+        tok_y = self.token_tree.yview()[0] if preserve_scroll else 0.0
+        sym_y = self.symbol_tree.yview()[0] if preserve_scroll else 0.0
+        warn_y = self.warning_tree.yview()[0] if preserve_scroll else 0.0
+        tree_y = self.syntax_tree_text.yview()[0] if preserve_scroll else 0.0
 
         # Captured text
         self.code_text.configure(state=tk.NORMAL)
         self.code_text.delete("1.0", tk.END)
         self.code_text.insert("1.0", text)
         self.code_text.configure(state=tk.DISABLED)
+        if preserve_scroll:
+            self.code_text.yview_moveto(code_y)
+            self.code_text.xview_moveto(code_x)
 
         # Tokens
         self._token_by_iid.clear()
@@ -283,6 +443,8 @@ class ScreenCodeParserApp:
             loc = f"{tok.start_line}:{tok.start_col}-{tok.end_line}:{tok.end_col}"
             iid = self.token_tree.insert("", tk.END, values=(tok.token_type.value, loc, repr(tok.text)))
             self._token_by_iid[iid] = tok
+        if preserve_scroll:
+            self.token_tree.yview_moveto(tok_y)
 
         # Syntax errors
         self.error_tree.delete(*self.error_tree.get_children())
@@ -294,7 +456,7 @@ class ScreenCodeParserApp:
         self._warning_by_iid.clear()
         self.symbol_tree.delete(*self.symbol_tree.get_children())
         self.warning_tree.delete(*self.warning_tree.get_children())
-        sym_res = build_symbol_table(result)
+        sym_res = symbol_result if symbol_result is not None else build_symbol_table(result)
         if sym_res is None:
             self.symbol_tree.insert("", tk.END, values=("Not supported yet", "", "", "", ""))
             self.warning_tree.insert("", tk.END, values=("", "", "Not supported yet"))
@@ -314,10 +476,16 @@ class ScreenCodeParserApp:
                     values=(warn.kind, f"{warn.line}:{warn.col}", warn.message),
                 )
                 self._warning_by_iid[iid] = warn
+        if preserve_scroll:
+            self.symbol_tree.yview_moveto(sym_y)
+            self.warning_tree.yview_moveto(warn_y)
 
         # Syntax tree
         self._update_syntax_tree_view()
-        self.status_var.set(status_text)
+        if preserve_scroll:
+            self.syntax_tree_text.yview_moveto(tree_y)
+        if status_text:
+            self.status_var.set(status_text)
 
     def refresh(self) -> None:
         if self.source_var.get() == "VS Code":
@@ -390,12 +558,19 @@ class ScreenCodeParserApp:
     def _update_syntax_tree_view(self) -> None:
         self.syntax_tree_text.configure(state=tk.NORMAL)
         self.syntax_tree_text.delete("1.0", tk.END)
-        if self._last_result is not None:
+        tree_to_show = None
+        prefix = ""
+        if self._tree_is_out_of_date and self._last_valid_tree is not None:
+            tree_to_show = self._last_valid_tree
+            prefix = "[OUT OF DATE - showing last valid syntax tree]\n"
+        elif self._last_result is not None:
+            tree_to_show = self._last_result.syntax_tree
+        if tree_to_show is not None:
             formatted = format_syntax_tree(
-                self._last_result.syntax_tree,
+                tree_to_show,
                 named_only=not self.full_tree_var.get(),
             )
-            self.syntax_tree_text.insert("1.0", formatted)
+            self.syntax_tree_text.insert("1.0", prefix + formatted)
         self.syntax_tree_text.configure(state=tk.DISABLED)
 
     def _highlight_range(self, start_line: int, start_col: int, end_line: int, end_col: int) -> None:
