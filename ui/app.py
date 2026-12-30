@@ -18,6 +18,7 @@ from parser import (
     Token,
     WarningItem,
     build_symbol_table,
+    check_types,
     detect_language_from_title,
     format_syntax_tree,
     parse_code,
@@ -306,7 +307,7 @@ class ScreenCodeParserApp:
                     values=(sym.name, sym.kind, sym.scope, f"{sym.def_line}:{sym.def_col}", used_str),
                 )
                 self._symbol_by_iid[iid] = sym
-            for warn in sym_res.warnings:
+            for warn in sym_res.warnings + check_types(result, sym_res):
                 iid = self.warning_tree.insert(
                     "",
                     tk.END,

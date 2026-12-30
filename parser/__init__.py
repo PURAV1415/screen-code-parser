@@ -1,5 +1,6 @@
 from .language_detector import SupportedLanguage, detect_language_from_title
 from .symbol_table import Symbol, SymbolTableResult, WarningItem, build_symbol_table
+from .type_checker import check_types
 from .ts_parser import (
     ParseResult,
     SyntaxErrorInfo,
@@ -24,4 +25,5 @@ __all__ = [
     "WarningItem",
     "SymbolTableResult",
     "build_symbol_table",
+    "check_types",
 ]

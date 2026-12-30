@@ -1,17 +1,9 @@
-import os
-from functools import wraps
-from typing import List
+x = "hello"
+y = x + 5
+n = len(10)
 
-total = 0
+def add(a, b):
+    return a + b
 
-def add(price: List, tax_rate=total):
-    tax = 5
-    return total + price + bonus
-
-@wraps(add)
-def show(item):
-    match item:
-        case [first]:
-            print(f"{first} {ghost}", sep=",")
-
-é = 1; print(missing)
+add(1)
+ok = 3 * "hi"
